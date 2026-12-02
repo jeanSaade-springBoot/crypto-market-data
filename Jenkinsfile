@@ -15,6 +15,38 @@ pipeline {
         stage('Checkout') { steps { checkout scm } }
         stage('Build') { steps { bat 'call mvn clean package -DskipTests' } }
         stage('Test') { steps { bat 'call mvn test' } }
+        stage('Verify approved source and stage the tested JAR') {
+            steps {
+                powershell '''
+                    $ErrorActionPreference = 'Stop'
+                    $changed = @(git diff --name-only 9486b8f7a229851b625514b9610452b8821212e2 HEAD -- src pom.xml)
+                    if ($LASTEXITCODE -ne 0 -or $changed.Count -ne 1 -or
+                        $changed[0] -cne 'src/main/java/com/crypto/marketdata/StreamPublisher.java') {
+                        throw 'Unexpected collector application source scope'
+                    }
+                    $clean = @(git status --porcelain --untracked-files=all -- src pom.xml)
+                    if ($LASTEXITCODE -ne 0 -or $clean.Count -ne 0) { throw 'Unclean application checkout' }
+                    $raw = [IO.File]::ReadAllText((Join-Path $PWD 'src/main/java/com/crypto/marketdata/StreamPublisher.java'))
+                    $normalized = $raw.Replace([string][char]13,'')
+                    $digest = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($normalized))).Replace('-','')
+                    if ($digest -cne '7AE2804DA7934D014320B0FE760CF55508836AA0F8B9F38464FF080E77B74D03') { throw 'Collector source bytes differ from the validated patch' }
+                    $approved = '14EBD4D6E0ADC184D21979864B3CC554446C2C55B8286829C2595A5C5A2AF4BC'
+                    $staged = 'C:/apps/crypto-market-data/release-staging/ARCH-008/crypto-market-data-reviewed.jar'
+                    if ((Get-FileHash -LiteralPath $staged -Algorithm SHA256).Hash -cne $approved) { throw 'Unapproved promotion bytes' }
+                    $built = @(Get-ChildItem -LiteralPath 'target' -Filter '*.jar' -File)
+                    if($built.Count -ne 1){throw 'Expected one fresh Jenkins build output'}
+                    Move-Item -LiteralPath $built[0].FullName -Destination (Join-Path $PWD 'target/jenkins-comparison.jar.build')
+                    Copy-Item -LiteralPath $staged -Destination (Join-Path $PWD 'target/crypto-market-data-reviewed.jar')
+                '''
+            }
+        }
+        stage('Approve the exact collector cutover') {
+            input {
+                message 'Approve one supervised ARCH-008 collector deployment. Confirm exclusive launcher control, verified staging, expected #6 owner and retained rollback configuration.'
+                ok 'Approve collector cutover'
+            }
+            steps { echo 'Supervised collector cutover acknowledged.' }
+        }
         stage('Deploy through WinSW') {
             steps {
                 powershell '''
@@ -78,7 +110,7 @@ pipeline {
                         }
                     }
                     function Assert-ApprovedRelease($path) {
-                        $approved = '856F605363557623AF8C54BB18D4D06C84152318074CA4368F0BAF8DB755C5A0'
+                        $approved = '14EBD4D6E0ADC184D21979864B3CC554446C2C55B8286829C2595A5C5A2AF4BC'
                         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
                             throw 'Approved release artifact is missing.'
                         }
@@ -121,6 +153,7 @@ pipeline {
                         throw 'Unexpected service installation or startup mode.'
                     }
                     Assert-Owned $initial
+                    Assert-Hash $jar '7C4DF16DA93FBF58A8C588C311BD7220B885397059313C99B2EDA1AAE5E7E62B'
                     $wasDelayed = (Get-ItemProperty -LiteralPath $serviceKey -Name DelayedAutoStart -ErrorAction SilentlyContinue).DelayedAutoStart -eq 1
                     $candidates = @(Get-ChildItem -LiteralPath 'target' -Filter '*.jar' -File)
                     if ($candidates.Count -ne 1) { throw 'Expected exactly one built executable JAR.' }

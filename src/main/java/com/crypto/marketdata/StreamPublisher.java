@@ -16,12 +16,14 @@ import java.util.*;
 public class StreamPublisher {
     private final JdbcTemplate jdbc;
     private final boolean enabled;
+    private final boolean reuseLockedCursor;
     @org.springframework.beans.factory.annotation.Autowired
     private OwnershipGate gate;
     @org.springframework.beans.factory.annotation.Autowired(required=false)
     private io.micrometer.core.instrument.MeterRegistry meters;
     public StreamPublisher(JdbcTemplate jdbc, Environment env) {
         this.jdbc=jdbc; enabled=env.getProperty("market-data.stream.enabled",Boolean.class,false);
+        reuseLockedCursor=env.getProperty("market-data.stream.reuse-locked-cursor",Boolean.class,false);
     }
     @jakarta.annotation.PostConstruct
     public void validateSchema() {
@@ -31,7 +33,8 @@ public class StreamPublisher {
         org.slf4j.LoggerFactory.getLogger(StreamPublisher.class).info("[FIX-133][ORDERING_CONFIGURATION] isolatedWebsocketWatermark=true, publicationEnabled={}",enabled);
     }
     public record Observation(String symbol,String interval,Instant open,Instant close,boolean closed,
-        Instant observed,Instant received,BigDecimal price,String source,String hash,String classification) {
+        Instant observed,Instant received,BigDecimal price,String source,String hash,String classification,
+        long lockedSequence) {
         boolean accepted() { return "LIVE".equals(classification) || "HISTORICAL_ONLY".equals(classification); }
     }
     public Observation prepare(String symbol,String interval,Instant open,Instant close,boolean closed,
@@ -63,7 +66,8 @@ public class StreamPublisher {
                 "outcome",status==STATUS_COMMITTED?"committed":"rolled_back").record(System.nanoTime()-afterFence,java.util.concurrent.TimeUnit.NANOSECONDS);}
         });
         jdbc.update("INSERT IGNORE INTO market_data_stream_cursor(symbol) VALUES(?)",symbol);
-        jdbc.queryForObject("SELECT last_sequence FROM market_data_stream_cursor WHERE symbol=? FOR UPDATE",Long.class,symbol);
+        long lockedSequence=jdbc.queryForObject(
+                "SELECT last_sequence FROM market_data_stream_cursor WHERE symbol=? FOR UPDATE",Long.class,symbol);
         String hash=hash(payload);
         var versions=jdbc.queryForList("SELECT observed_at,closed,payload_hash FROM market_data_stream_version WHERE symbol=? AND interval_code=? AND open_time=? FOR UPDATE",symbol,interval,Timestamp.from(open));
         boolean websocket="LIVE_WEBSOCKET".equals(source);
@@ -106,7 +110,8 @@ public class StreamPublisher {
                     || open.isBefore(((Timestamp)lane.getFirst().get("open_time")).toInstant()))) classification="HISTORICAL_ONLY";
             else jdbc.update("INSERT INTO market_data_stream_lane(symbol,interval_code,observed_at,open_time) VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE observed_at=VALUES(observed_at),open_time=VALUES(open_time)",symbol,interval,Timestamp.from(observed),Timestamp.from(open));
         }
-        Observation result=new Observation(symbol,interval,open,close,closed,observed,received,price,source,hash,classification);
+        Observation result=new Observation(symbol,interval,open,close,closed,observed,received,price,source,hash,
+                classification,lockedSequence);
         if(result.accepted()) jdbc.update("""
             INSERT INTO market_data_stream_version(symbol,interval_code,open_time,observed_at,closed,payload_hash) VALUES(?,?,?,?,?,?)
             ON DUPLICATE KEY UPDATE observed_at=VALUES(observed_at),closed=VALUES(closed),payload_hash=VALUES(payload_hash)
@@ -130,8 +135,16 @@ public class StreamPublisher {
     }
     public void publish(Observation e) {
         if(e==null || (!"1m".equals(e.interval())&&!e.closed())) return;
-        long sequence=jdbc.queryForObject("SELECT last_sequence FROM market_data_stream_cursor WHERE symbol=?",Long.class,e.symbol())+1;
-        jdbc.update("UPDATE market_data_stream_cursor SET last_sequence=? WHERE symbol=?",sequence,e.symbol());
+        long sequence;
+        if (reuseLockedCursor) {
+            sequence=Math.addExact(e.lockedSequence(),1);
+            int updated=jdbc.update("UPDATE market_data_stream_cursor SET last_sequence=? WHERE symbol=? AND last_sequence=?",
+                    sequence,e.symbol(),e.lockedSequence());
+            if(updated!=1) throw new IllegalStateException("Locked stream sequence changed before publication");
+        } else {
+            sequence=jdbc.queryForObject("SELECT last_sequence FROM market_data_stream_cursor WHERE symbol=?",Long.class,e.symbol())+1;
+            jdbc.update("UPDATE market_data_stream_cursor SET last_sequence=? WHERE symbol=?",sequence,e.symbol());
+        }
         jdbc.update("""
             INSERT INTO market_data_stream_event(symbol,symbol_sequence,interval_code,candle_open_time,candle_close_time,
             closed,observed_at,received_at,price,source,classification,payload_hash) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
